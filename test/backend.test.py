@@ -113,6 +113,80 @@ class DesktopValidationTests(unittest.TestCase):
         self.assertTrue(self.mod._valid_desktop(sample))
 
 
+class ExternalRootTests(unittest.TestCase):
+    """Plugged-in drives are discovered from mountinfo and walked live."""
+
+    def setUp(self):
+        self.mod = load_backend()
+        self.tmp = tempfile.mkdtemp(prefix="ferret-mnt-")
+        self.media = os.path.join(self.tmp, "media")
+        for name in ("Ame 2TB", "usb", "usb/inner", "nas", "remote", "ntfs"):
+            os.makedirs(os.path.join(self.media, name), exist_ok=True)
+        self.addCleanup(shutil.rmtree, self.tmp)
+
+    def _mountinfo(self, entries):
+        path = os.path.join(self.tmp, "mountinfo")
+        with open(path, "w", encoding="utf-8") as fh:
+            for i, (mnt, fstype) in enumerate(entries):
+                esc = mnt.replace(" ", "\\040")
+                fh.write(f"{100 + i} 29 8:{i} / {esc} rw,relatime shared:1 - "
+                         f"{fstype} /dev/sd{i} rw\n")
+        return path
+
+    def roots(self, entries):
+        return self.mod.external_roots(
+            self._mountinfo(entries), prefixes=(self.media + "/",))
+
+    def test_unescapes_spaces(self):
+        mnt = os.path.join(self.media, "Ame 2TB")
+        self.assertEqual(self.roots([(mnt, "ntfs3")]), [mnt])
+
+    def test_ignores_mounts_outside_prefixes(self):
+        self.assertEqual(self.roots([("/boot", "vfat"), ("/", "btrfs")]), [])
+
+    def test_skips_network_and_remote_fuse(self):
+        nas = os.path.join(self.media, "nas")
+        remote = os.path.join(self.media, "remote")
+        self.assertEqual(
+            self.roots([(nas, "nfs4"), (remote, "fuse.sshfs")]), [])
+
+    def test_keeps_local_fuse(self):
+        ntfs = os.path.join(self.media, "ntfs")
+        self.assertEqual(self.roots([(ntfs, "fuseblk")]), [ntfs])
+
+    def test_nested_mount_collapses_into_parent(self):
+        usb = os.path.join(self.media, "usb")
+        inner = os.path.join(usb, "inner")
+        self.assertEqual(self.roots([(usb, "ext4"), (inner, "vfat")]), [usb])
+
+    def test_skips_missing_mountpoint(self):
+        gone = os.path.join(self.media, "unplugged")
+        self.assertEqual(self.roots([(gone, "exfat")]), [])
+
+    def test_unreadable_mountinfo_is_empty(self):
+        self.assertEqual(self.mod.external_roots(
+            os.path.join(self.tmp, "nope")), [])
+
+    def test_drive_files_rank_as_user_files(self):
+        drive = os.path.join(self.media, "Ame 2TB")
+        self.mod.EXTERNAL_ROOTS[:] = [drive]
+        on_drive = self.mod.score(drive + "/Films/budget.xlsx", ["budget"], "budget")
+        system = self.mod.score("/opt/x/Films/budget.xlsx", ["budget"], "budget")
+        recycle = self.mod.score(
+            drive + "/$RECYCLE.BIN/Films/budget.xlsx", ["budget"], "budget")
+        self.assertGreater(on_drive, system)
+        self.assertGreater(on_drive, recycle)
+
+    def test_drive_walk_finds_files(self):
+        if not self.mod.BIN.get("fd"):
+            self.skipTest("fd not installed")
+        drive = os.path.join(self.media, "Ame 2TB")
+        target = os.path.join(drive, "ferret-drive-probe.txt")
+        open(target, "w").close()
+        self.mod.EXTERNAL_ROOTS[:] = [drive]
+        self.assertIn(target, self.mod.external_source(["ferret-drive-probe"]))
+
+
 class CliTests(unittest.TestCase):
     def test_search_returns_json(self):
         out = subprocess.check_output(

@@ -44,7 +44,7 @@ All local. Ferret does not phone home.
 |---|---|
 | `/usr/bin/python3` | `ferret-search` |
 | `plocate` | indexed whole-disk search |
-| `fd` | live walk of `$HOME` (falls back to `fdfind`) |
+| `fd` | live walk of `$HOME` and plugged-in drives (falls back to `fdfind`) |
 | PyGObject (GIO) | default-app resolution |
 | `uwsm-app` | scoped launch on Omarchy; skipped if missing |
 | `xdg-open` | fallback opener if GIO/`uwsm-app` cannot launch |
@@ -57,7 +57,7 @@ validated `.desktop` file path) rather than by executing a desktop ID as a
 command.
 
 `plocate` is only as fresh as the last `plocate-updatedb.timer` run. `fd`
-covers files created since then, under `$HOME`.
+covers files created since then, under `$HOME` and on any plugged-in drive.
 
 ## Keys
 
@@ -77,15 +77,20 @@ is up, so the summon key does not reach the compositor to toggle it back off.
 
 ## How the search works
 
-Two sources are merged on every query:
+Three sources are merged on every query:
 
 - **plocate** — the whole disk, from the system index. ~20 ms. As fresh as the
   last `plocate-updatedb.timer` run.
 - **fd** — a live walk of `$HOME`. ~100 ms warm. Covers anything made since
   that index was built, so a file you saved a minute ago is findable.
+- **fd (drives)** — a live walk of every plugged-in drive, found per query in
+  `/proc/self/mountinfo` (mounts under `/run/media/`, `/media/`, `/mnt/`).
+  Network and remote-FUSE mounts are skipped so a dead server cannot stall a
+  keystroke. It runs as its own process, so a slow drive only delays its own
+  results.
 
 Results are merged, deduped, and scored: exact name beats prefix beats
-substring beats a path-only match; your own files outrank the system's;
+substring beats a path-only match; your own files (in `$HOME` or on a plugged-in drive) outrank the system's;
 `node_modules`, `.cache`, build output and browser state are pushed down;
 recently-modified files get a nudge. If a literal search comes back thin, the
 query is retried as an abbreviation (`lknfl` finds `looknfeel.lua`).
@@ -131,9 +136,12 @@ omarchy-shell shell rescanPlugins
 
 MIT. See `LICENSE`.
 
-## Not indexed
+## External drives
 
-`/etc/updatedb.conf` usually prunes `/mnt` and `/media`, so files on an
-external drive are not in the plocate index. They are still reachable if they
-live under `$HOME` (the `fd` pass covers that); otherwise add the mount point
-to `updatedb.conf` and re-run `updatedb`.
+plocate cannot see hot-plugged drives: `updatedb` runs nightly as root, so a
+drive that was not plugged in at that moment is not in the index, and
+`/etc/updatedb.conf` usually prunes `/media` and `/mnt` anyway. Ferret walks
+mounted drives live instead, so their files are searchable the moment the
+drive mounts, with no `updatedb.conf` changes. Drive files rank just below
+`$HOME` files; `$RECYCLE.BIN`, `System Volume Information` and `.Trash-*`
+are pushed down.

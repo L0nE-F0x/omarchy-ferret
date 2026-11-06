@@ -105,7 +105,23 @@ NOISE = (
     ("/google-chrome-headless/", 320),
     ("/.grok/bundled/", 250),
     ("/.claude/projects/", 150),
+    # Windows / NTFS plumbing on external drives.
+    ("/$recycle.bin/", 500),
+    ("/system volume information/", 500),
+    ("/.trash-", 500),
+    ("/found.000/", 300),
 )
+
+# Where plugged-in drives get mounted (udisks uses /run/media/$USER).
+EXTERNAL_PREFIXES = ("/run/media/", "/media/", "/mnt/")
+# Network filesystems: never walked live, a dead server would hang fd.
+REMOTE_FS = frozenset((
+    "nfs", "nfs4", "cifs", "smb3", "smbfs", "9p", "afs", "ceph", "glusterfs",
+    "sshfs", "davfs", "ncpfs",
+))
+# FUSE drivers that sit on a local block device and are safe to walk.
+LOCAL_FUSE = frozenset(("fuseblk", "fuse.exfat", "fuse.ntfs-3g", "fuse.ntfs"))
+EXTERNAL_ROOTS = []
 
 # Where a person actually keeps their stuff.
 PRIME = (
@@ -337,19 +353,77 @@ def locate_fuzzy(tokens):
     return run([plocate, "-i", "--regexp", "--limit", str(SOURCE_LIMIT), "--", pattern])
 
 
-def fd_source(tokens):
-    """Live walk of $HOME so today's files are findable before tonight's
-    updatedb. fd takes one pattern, so filter on the longest token and let
-    the scorer handle the rest."""
+def _unescape_mountinfo(field):
+    """mountinfo octal-escapes space, tab, newline and backslash (\\040...)."""
+    return re.sub(r"\\([0-7]{3})", lambda m: chr(int(m.group(1), 8)), field)
+
+
+def external_roots(mountinfo="/proc/self/mountinfo", prefixes=None):
+    """Mount points of plugged-in drives, read live from mountinfo.
+
+    plocate cannot see these: updatedb runs nightly as root, and a drive
+    that was not plugged in at that moment is simply absent from the index
+    (and /media, /mnt are pruned outright). So they get a live fd walk,
+    same as $HOME. Only real filesystems under the removable-media roots
+    count; network and FUSE mounts are skipped so a dead server cannot
+    stall a keystroke.
+    """
+    prefixes = EXTERNAL_PREFIXES if prefixes is None else tuple(prefixes)
+    roots = []
+    try:
+        with open(mountinfo, encoding="utf-8", errors="replace") as fh:
+            lines = fh.readlines()
+    except OSError:
+        return roots
+    home = HOME.rstrip("/") + "/"
+    for line in lines:
+        left, sep, right = line.partition(" - ")
+        if not sep:
+            continue
+        fields = left.split()
+        fstype = right.split()[0] if right.split() else ""
+        if len(fields) < 5:
+            continue
+        mnt = _unescape_mountinfo(fields[4])
+        if not any(mnt.startswith(p) for p in prefixes):
+            continue
+        if fstype.startswith("fuse") and fstype not in LOCAL_FUSE:
+            continue
+        if fstype in REMOTE_FS:
+            continue
+        if (mnt + "/").startswith(home):
+            continue  # already covered by the $HOME walk
+        if os.path.isdir(mnt) and os.access(mnt, os.R_OK | os.X_OK):
+            roots.append(mnt)
+    # A mount nested inside another external root is walked via its parent.
+    roots = sorted(set(roots))
+    return [r for r in roots
+            if not any(r != o and r.startswith(o.rstrip("/") + "/") for o in roots)]
+
+
+def _fd_walk(tokens, roots):
     fd = BIN.get("fd")
-    if not fd:
+    if not fd or not roots:
         return []
     longest = max(tokens, key=len)
     return run([
         fd, "--hidden", "--absolute-path", "--color", "never",
         "--max-results", str(SOURCE_LIMIT),
-        "--ignore-case", "--fixed-strings", "--", longest, HOME,
-    ])
+        "--ignore-case", "--fixed-strings", "--", longest,
+    ] + list(roots))
+
+
+def fd_source(tokens):
+    """Live walk of $HOME so today's files are findable before tonight's
+    updatedb. fd takes one pattern, so filter on the longest token and let
+    the scorer handle the rest."""
+    return _fd_walk(tokens, [HOME])
+
+
+def external_source(tokens):
+    """Live walk of plugged-in drives. A separate process from the $HOME
+    walk, so a slow or spinning-up drive can only time out its own results."""
+    return _fd_walk(tokens, EXTERNAL_ROOTS)
 
 
 def subsequence_span(needle, haystack):
@@ -406,6 +480,11 @@ def score(path, tokens, query):
     # Prefer the user's own files over the system's, strongly.
     if lower.startswith(HOME.lower() + "/"):
         points += 90
+        if any(p.lower() in lower for p in PRIME):
+            points += 45
+    elif any(lower.startswith(r.lower() + "/") for r in EXTERNAL_ROOTS):
+        # A plugged-in drive is the user's own stuff too, just not $HOME.
+        points += 80
         if any(p.lower() in lower for p in PRIME):
             points += 45
     elif lower.startswith("/etc/"):
@@ -468,10 +547,12 @@ def search(query):
         return []
     tokens = query.split()
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
+    EXTERNAL_ROOTS[:] = external_roots()
+    with ThreadPoolExecutor(max_workers=3) as pool:
         a = pool.submit(locate_source, tokens)
         b = pool.submit(fd_source, tokens)
-        paths = set(a.result()) | set(b.result())
+        c = pool.submit(external_source, tokens)
+        paths = set(a.result()) | set(b.result()) | set(c.result())
 
     results = enrich(paths, tokens, query)
     # Thin literal result set: retry as an abbreviation before giving up.
