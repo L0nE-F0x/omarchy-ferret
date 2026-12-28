@@ -81,8 +81,11 @@ Three sources are merged on every query:
 
 - **plocate** — the whole disk, from the system index. ~20 ms. As fresh as the
   last `plocate-updatedb.timer` run.
-- **fd** — a live walk of `$HOME`. ~100 ms warm. Covers anything made since
-  that index was built, so a file you saved a minute ago is findable.
+- **fd** — a live walk of `$HOME` with `--no-ignore` (pruning only VCS/cache
+  plumbing like `.git`, `node_modules`, and `.cache` unless explicitly searched
+  for). ~150 ms warm. Covers anything made since that index was built —
+  including `.gitignore`'d project outputs like `bin/`, `build/`, `dist/`, and
+  `target/` — and supports multi-token and `/` path queries live.
 - **fd (drives)** — a live walk of every plugged-in drive, found per query in
   `/proc/self/mountinfo` (mounts under `/run/media/`, `/media/`, `/mnt/`).
   Network and remote-FUSE mounts are skipped so a dead server cannot stall a
@@ -121,6 +124,8 @@ The backend runs standalone, which is the quickest way to check ranking:
 Ranking lives in `ferret-search`:
 
 - `NOISE` — path fragments to push down, with their penalties.
+- `FD_PRUNE` — pure plumbing trees skipped during live `fd` walks (unless
+  explicitly named in the query).
 - `PRIME` — directories to favour (`Documents`, `Projects`, …).
 - `RESULT_LIMIT` — how many rows reach the UI (default 60).
 - `score()` — the weights themselves.

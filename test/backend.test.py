@@ -187,6 +187,94 @@ class ExternalRootTests(unittest.TestCase):
         self.assertIn(target, self.mod.external_source(["ferret-drive-probe"]))
 
 
+class LiveFdWalkTests(unittest.TestCase):
+    """Live fd walks find gitignored outputs and multi-token/path queries."""
+
+    def setUp(self):
+        self.mod = load_backend()
+        if not self.mod.BIN.get("fd"):
+            self.skipTest("fd not installed")
+        self.tmp = tempfile.mkdtemp(prefix="ferret-fd-")
+        self.addCleanup(shutil.rmtree, self.tmp)
+
+        # Simulated git repo whose .gitignore hides generated output dirs.
+        self.repo = os.path.join(self.tmp, "Blood Review", "parallax")
+        os.makedirs(os.path.join(self.repo, ".git"), exist_ok=True)
+        with open(os.path.join(self.repo, ".gitignore"), "w", encoding="utf-8") as fh:
+            fh.write("/bin/\n/dist/\n*.mp4\n")
+        with open(os.path.join(self.repo, ".ignore"), "w", encoding="utf-8") as fh:
+            fh.write("/generated/\n")
+
+        self.tempest = os.path.join(self.repo, "bin", "tempest", "Tempest.mp4")
+        self.flight = os.path.join(self.repo, "bin", "horizon", "Flight.mp4")
+        self.generated = os.path.join(self.repo, "generated", "Report.html")
+        self.special = os.path.join(self.tmp, "Base Reality?", "a+b(1).txt")
+        self.git_obj = os.path.join(self.repo, ".git", "tempest-ref")
+        self.nm_file = os.path.join(self.repo, "node_modules", "pkg", "tempest.js")
+        self.cache_file = os.path.join(self.tmp, ".cache", "tempest-blob")
+
+        for path in (
+            self.tempest, self.flight, self.generated, self.special,
+            self.git_obj, self.nm_file, self.cache_file,
+        ):
+            os.makedirs(os.path.dirname(path), exist_ok=True)
+            open(path, "w", encoding="utf-8").close()
+
+    def walk(self, tokens):
+        return self.mod._fd_walk(tokens, [self.tmp])
+
+    def test_finds_gitignored_and_dotignored_outputs(self):
+        hits = self.walk(["tempest.mp4"])
+        self.assertIn(self.tempest, hits)
+        self.assertIn(self.generated, self.walk(["report.html"]))
+
+    def test_prunes_vcs_and_cache_plumbing_by_default(self):
+        hits = self.walk(["tempest"])
+        self.assertIn(self.tempest, hits)
+        self.assertNotIn(self.git_obj, hits)
+        self.assertNotIn(self.nm_file, hits)
+        self.assertNotIn(self.cache_file, hits)
+
+    def test_explicit_query_unprunes_matching_plumbing_dir(self):
+        self.assertIn(self.nm_file, self.walk(["node_modules", "tempest"]))
+        self.assertIn(self.cache_file, self.walk([".cache", "tempest"]))
+
+    def test_generic_tokens_do_not_unprune_nested_plumbing(self):
+        excludes = self.mod._fd_excludes(["local", "share", "index"])
+        self.assertIn(".local/share/Trash", excludes)
+        self.assertIn(".local/share/containers", excludes)
+        self.assertIn("IndexedDB", excludes)
+        trash_excludes = self.mod._fd_excludes(["trash"])
+        self.assertNotIn(".local/share/Trash", trash_excludes)
+        self.assertNotIn(".Trash-*", trash_excludes)
+
+    def test_multi_token_matches_across_parent_directories(self):
+        # Longest token ('parallax' / 'horizon') is in a parent dir, not basename.
+        self.assertIn(self.tempest, self.walk(["parallax", "tempest"]))
+        self.assertIn(self.flight, self.walk(["horizon", "flight"]))
+        self.assertIn(self.tempest, self.walk(["blood", "review", "mp4"]))
+
+    def test_slash_query_matches_full_path(self):
+        self.assertIn(self.tempest, self.walk(["tempest/tempest.mp4"]))
+        self.assertIn(self.tempest, self.walk(["bin/tempest"]))
+
+    def test_dedupes_substrings_and_escapes_regex_metacharacters(self):
+        self.assertEqual(
+            self.mod._fd_match_args(["temp", "tempest"]),
+            ["--fixed-strings", "--", "tempest"],
+        )
+        self.assertEqual(
+            self.mod._fd_match_args(["foo", "foo"]),
+            ["--fixed-strings", "--", "foo"],
+        )
+        self.assertIn(self.special, self.walk(["base", "reality?", "a+b(1).txt"]))
+
+    def test_flag_like_token_cannot_inject_fd_options(self):
+        args = self.mod._fd_match_args(["--exec"])
+        self.assertEqual(args, ["--fixed-strings", "--", "--exec"])
+        self.assertEqual(self.walk(["--exec"]), [])
+
+
 class CliTests(unittest.TestCase):
     def test_search_returns_json(self):
         out = subprocess.check_output(

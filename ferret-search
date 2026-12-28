@@ -22,6 +22,7 @@ or deadline.
 """
 
 import fcntl
+import itertools
 import json
 import os
 import re
@@ -110,6 +111,40 @@ NOISE = (
     ("/system volume information/", 500),
     ("/.trash-", 500),
     ("/found.000/", 300),
+)
+
+# Pure plumbing trees pruned from live fd walks so --no-ignore stays fast
+# and does not crowd out real project files under SOURCE_LIMIT. Project
+# output directories (bin/, build/, dist/, target/, out/, etc.) are NEVER
+# pruned here, so agent-generated artifacts inside .gitignore'd folders stay
+# immediately searchable. Any entry explicitly named in the query is skipped
+# so searching for e.g. "node_modules" or ".cache" still reaches it live.
+FD_PRUNE = (
+    ".git",
+    ".hg",
+    ".svn",
+    "node_modules",
+    "__pycache__",
+    ".cache",
+    "Cache_Data",
+    "Code Cache",
+    "GPUCache",
+    "DawnGraphiteCache",
+    "DawnWebGPUCache",
+    "GrShaderCache",
+    "ShaderCache",
+    "Service Worker",
+    "IndexedDB",
+    ".cargo/registry",
+    ".rustup",
+    ".npm",
+    ".gradle",
+    ".local/share/Trash",
+    ".local/share/containers",
+    "$RECYCLE.BIN",
+    "$Recycle.Bin",
+    "System Volume Information",
+    ".Trash-*",
 )
 
 # Where plugged-in drives get mounted (udisks uses /run/media/$USER).
@@ -401,22 +436,77 @@ def external_roots(mountinfo="/proc/self/mountinfo", prefixes=None):
             if not any(r != o and r.startswith(o.rstrip("/") + "/") for o in roots)]
 
 
+def _query_mentions_prune(pattern, tokens):
+    leaf = pattern.rsplit("/", 1)[-1].lower().strip(".*-")
+    low = pattern.lower()
+    for tok in tokens:
+        clean = tok.lstrip(".")
+        if not clean:
+            continue
+        if clean == leaf:
+            return True
+        if len(clean) >= 6 and clean in leaf:
+            return True
+        if "/" in low and clean in low and len(clean) >= 6 and clean not in ("local", "share"):
+            return True
+    return False
+
+
+def _fd_excludes(tokens):
+    args = []
+    for pattern in FD_PRUNE:
+        if not _query_mentions_prune(pattern, tokens):
+            args.extend(("--exclude", pattern))
+    return args
+
+
+def _rust_regex_escape(text):
+    """Escape Rust regex metacharacters for fd pattern arguments."""
+    return re.sub(r"([\\.^$|?*+()\[\]{}])", r"\\\1", text)
+
+
+def _fd_match_args(tokens):
+    """Build fd match flags and pattern from lowercase query tokens.
+
+    A single plain token matches basenames as a fixed string (fast, avoids
+    flooding SOURCE_LIMIT with every file under a matching directory name).
+    A single token containing '/' or multiple tokens switch to --full-path
+    so queries like 'parallax tempest', 'horizon flight', or
+    'tempest/Tempest.mp4' match files created since last night's updatedb.
+    """
+    uniq = list(dict.fromkeys(tokens))
+    eff = [t for t in uniq if not any(t != o and t in o for o in uniq)]
+    if not eff:
+        eff = uniq[:1]
+    if len(eff) == 1:
+        tok = eff[0]
+        if "/" in tok:
+            return ["--full-path", "--fixed-strings", "--", tok]
+        return ["--fixed-strings", "--", tok]
+    chosen = sorted(eff, key=len, reverse=True)[:3]
+    branches = [
+        ".*".join(_rust_regex_escape(part) for part in perm)
+        for perm in itertools.permutations(chosen)
+    ]
+    return ["--full-path", "--", "(?:" + "|".join(branches) + ")"]
+
+
 def _fd_walk(tokens, roots):
     fd = BIN.get("fd")
     if not fd or not roots:
         return []
-    longest = max(tokens, key=len)
     return run([
-        fd, "--hidden", "--absolute-path", "--color", "never",
+        fd, "--hidden", "--no-ignore", "--absolute-path", "--color", "never",
         "--max-results", str(SOURCE_LIMIT),
-        "--ignore-case", "--fixed-strings", "--", longest,
+        "--ignore-case",
+        *_fd_excludes(tokens),
+        *_fd_match_args(tokens),
     ] + list(roots))
 
 
 def fd_source(tokens):
-    """Live walk of $HOME so today's files are findable before tonight's
-    updatedb. fd takes one pattern, so filter on the longest token and let
-    the scorer handle the rest."""
+    """Live walk of $HOME (ignoring .gitignore so freshly generated project
+    outputs are findable before tonight's updatedb)."""
     return _fd_walk(tokens, [HOME])
 
 
